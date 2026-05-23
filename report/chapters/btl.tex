@@ -1,0 +1,480 @@
+% ============================================================
+% BAI TAP LON: He thong IoT Giam sat Moi truong FreeRTOS
+% YoloUNO (ESP32-S3) -- 6 Tasks -- Mutex -- TinyML -- Web Dashboard
+% ============================================================
+\section{Bài Tập Lớn -- Hệ thống IoT Giám sát Môi trường với FreeRTOS}
+
+\subsection{Tổng quan}
+
+Bài tập lớn xây dựng một hệ thống IoT giám sát môi trường hoàn chỉnh trên YoloUNO (ESP32-S3), kế thừa và mở rộng từ các bài lab 1--4. Hệ thống gồm 6 FreeRTOS task chạy song song, giao tiếp qua Mutex-protected Shared Data thay thế hoàn toàn biến toàn cục. Giao diện hiển thị chính là Web Dashboard IoT với đồng hồ SVG animated, biểu đồ xu hướng lịch sử cảm biến và điều khiển thiết bị từ xa qua điện thoại.
+
+\begin{table}[H]
+\centering
+\caption{Thông số phần cứng và phần mềm -- Bài tập lớn}
+\label{tab:btl-hw}
+\begin{tabularx}{\textwidth}{lX}
+  \toprule
+  \textbf{Thành phần} & \textbf{Thông số} \\
+  \midrule
+  Bo mạch             & Yolo Uno (ESP32-S3, 240\,MHz, Flash 8\,MB) \\
+  Cảm biến            & DHT20, I2C: SDA = GPIO11, SCL = GPIO12 \\
+  Thiết bị 1          & LED onboard GPIO48 \\
+  Thiết bị 2          & LED Module chân D5 (GPIO5) \\
+  NeoPixel RGB        & GPIO45, thư viện Adafruit NeoPixel \\
+  Web Server          & ESP32 WebServer, chế độ AP + STA, IP \texttt{192.168.4.1} \\
+  WiFi                & \texttt{WIFI\_AP\_STA}: AP \texttt{YoloUNO\_BTL} + STA \texttt{1007-H1} \\
+  TinyML              & TFLite Micro, model từ \texttt{model\_data.h} (Lab 4) \\
+  MQTT Cloud          & CoreIOT \texttt{app.coreiot.io:1883}, thư viện PubSubClient \\
+  Đồng bộ Task        & FreeRTOS Mutex -- không dùng biến toàn cục \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+So với Lab 4, bài tập lớn có một số điểm khác biệt và mở rộng như sau. Thứ nhất, toàn bộ dữ liệu chia sẻ giữa các task được đặt trong struct \texttt{AppData} và bảo vệ bởi \texttt{xSemaphoreCreateMutex()}, không còn biến \texttt{extern} nào trong codebase. Thứ hai, Web Dashboard IoT được xây dựng với SVG gauge, biểu đồ lịch sử 20 điểm và animation CRITICAL thay cho giải pháp text thuần. Thứ ba, hệ thống có hai thiết bị điều khiển độc lập -- LED Board (GPIO48) và LED Module (GPIO5) -- với endpoint riêng trên web server. Thứ tư, cảm biến được phân loại thành ba trạng thái rõ ràng NORMAL, WARNING và CRITICAL, phản ánh đồng thời lên LED, NeoPixel và Dashboard. Ngoài ra, em bổ sung circular buffer 20 điểm lưu trong RAM ESP32 để phục vụ biểu đồ xu hướng trên web.
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần I: Kiến trúc Mutex -- Shared Data}
+
+\subsubsection{Vấn đề với biến toàn cục trong hệ thống đa task}
+
+Trong hệ thống RTOS đa task, nhiều task có thể đọc và ghi cùng một vùng dữ liệu không có cơ chế kiểm soát. Đây là race condition điển hình: task A đang ghi dữ liệu dở thì bị preempt, task B đọc giá trị chưa hoàn chỉnh. Trong BTL này, em giải quyết bằng cách đóng gói toàn bộ dữ liệu dùng chung vào struct \texttt{AppData} và bảo vệ mỗi thao tác đọc/ghi bằng một mutex duy nhất.
+
+\subsubsection{Cấu trúc AppData và Mutex}
+
+\begin{lstlisting}[language=C++,caption={shared\_data.cpp -- AppData struct và mutex},label={lst:btl-sharedcpp}]
+struct AppData {
+    float   temperature;    // Nhiet do (doc boi TaskSensor, dung boi 4 task khac)
+    float   humidity;       // Do am
+    float   anomaly_score;  // Ket qua TinyML inference
+    bool    led48;          // Trang thai LED Board GPIO48 (dieu khien tu web)
+    bool    led_module;     // Trang thai LED Module GPIO5 (dieu khien tu web)
+    bool    wifi_connected; // WiFi STA da ket noi chua
+    uint8_t state;          // 0=NORMAL, 1=WARNING, 2=CRITICAL
+};
+
+static AppData           _data  = {25.0f, 60.0f, 0.0f, true, false, false, 0};
+static SemaphoreHandle_t _mutex = NULL;
+
+void sd_init() {
+    _mutex = xSemaphoreCreateMutex(); // Goi trong setup() TRUOC khi tao bat ky task nao
+}
+
+// Pattern chung cho tat ca getter/setter
+void sd_set_sensor(float t, float h) {
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _data.temperature = t;
+        _data.humidity    = h;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void sd_get_sensor(float *t, float *h) {
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        *t = _data.temperature;
+        *h = _data.humidity;
+        xSemaphoreGive(_mutex);
+    }
+}
+\end{lstlisting}
+
+Đáng chú ý là mỗi lần \texttt{xSemaphoreTake()} đều dùng timeout 100\,ms thay vì \texttt{portMAX\_DELAY}. Cách này đảm bảo nếu mutex bị giữ quá lâu do lỗi bất ngờ, task sẽ tự bỏ qua thao tác đó thay vì treo hệ thống vô thời hạn -- một thiết kế phòng thủ phù hợp với hệ thống nhúng thực tế.
+
+\subsubsection{Circular Buffer lịch sử cảm biến}
+
+Để phục vụ biểu đồ xu hướng trên Web Dashboard, em bổ sung một circular buffer 20 phần tử vào shared data. Mỗi lần TaskSensorLCD đọc thành công sẽ gọi \texttt{sd\_add\_history()} để lưu điểm mới vào buffer. TaskWebServer đọc lại qua \texttt{sd\_get\_history()} khi có request đến endpoint \texttt{/history}:
+
+\begin{lstlisting}[language=C++,caption={shared\_data.cpp -- circular buffer lịch sử cảm biến},label={lst:btl-history-impl}]
+static SensorPoint _history[HISTORY_SIZE]; // HISTORY_SIZE = 20
+static int _hist_count = 0;
+static int _hist_head  = 0;
+
+void sd_add_history(float t, float h) {
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _history[_hist_head].t = t;
+        _history[_hist_head].h = h;
+        _hist_head = (_hist_head + 1) % HISTORY_SIZE; // vong tron
+        if (_hist_count < HISTORY_SIZE) _hist_count++;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+int sd_get_history(SensorPoint *buf, int maxLen) {
+    int cnt = 0;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        cnt = (_hist_count < maxLen) ? _hist_count : maxLen;
+        int start = (_hist_head - cnt + HISTORY_SIZE) % HISTORY_SIZE;
+        for (int i = 0; i < cnt; i++)
+            buf[i] = _history[(start + i) % HISTORY_SIZE];
+        xSemaphoreGive(_mutex);
+    }
+    return cnt;
+}
+\end{lstlisting}
+
+\subsubsection{Giao diện shared\_data.h}
+
+Toàn bộ API của module shared data được khai báo trong \texttt{shared\_data.h}. Mỗi getter/setter tương ứng với một trường dữ liệu trong \texttt{AppData}, comment chỉ rõ task nào có trách nhiệm ghi và task nào được phép đọc:
+
+\begin{lstlisting}[language=C++,caption={shared\_data.h -- toàn bộ API dùng chung giữa 6 task},label={lst:btl-sharedh}]
+void sd_init();
+
+void sd_set_sensor(float t, float h);   // Ghi boi: TaskSensorLCD
+void sd_get_sensor(float *t, float *h); // Doc boi: TinyML, CoreIOT, WebServer
+
+void sd_set_anomaly(float score);       // Ghi boi: TaskTinyML
+float sd_get_anomaly();                 // Doc boi: WebServer, CoreIOT
+
+void sd_set_led48(bool state);          // Ghi boi: WebServer (toggle)
+bool sd_get_led48();                    // Doc boi: TaskLED
+void sd_set_led_module(bool state);
+bool sd_get_led_module();
+
+void sd_set_state(uint8_t state);       // Ghi boi: TaskSensorLCD
+uint8_t sd_get_state();                 // Doc boi: WebServer, TaskNeoPixel
+
+void sd_set_wifi(bool connected, const char *ip); // Ghi boi: TaskCoreIOT
+bool sd_get_wifi_connected();
+
+#define HISTORY_SIZE 20
+struct SensorPoint { float t; float h; };
+void sd_add_history(float t, float h);             // Ghi boi: TaskSensorLCD
+int  sd_get_history(SensorPoint *buf, int maxLen); // Doc boi: WebServer
+\end{lstlisting}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần II: Kiến trúc 6 RTOS Tasks}
+
+\begin{table}[H]
+\centering
+\caption{Danh sách 6 RTOS Tasks -- Bài tập lớn}
+\label{tab:btl-tasks}
+\begin{tabularx}{\textwidth}{lllX}
+  \toprule
+  \textbf{Task} & \textbf{Stack} & \textbf{Priority} & \textbf{Chức năng} \\
+  \midrule
+  \texttt{TaskLED}       & 2048 & 1 & Điều khiển LED Board (GPIO48) và LED Module (GPIO5) \\
+  \texttt{TaskNeoPixel}  & 2048 & 1 & NeoPixel RGB đổi màu theo độ ẩm \\
+  \texttt{TaskSensorLCD} & 4096 & 2 & Đọc DHT20 mỗi 5\,s, phân loại NORMAL/WARNING/CRITICAL \\
+  \texttt{TaskWebServer} & 8192 & 2 & Web Dashboard, điều khiển thiết bị từ xa \\
+  \texttt{TaskTinyML}    & 8192 & 1 & Inference TFLite, tính anomaly score \\
+  \texttt{TaskCoreIOT}   & 4096 & 1 & WiFi STA, MQTT telemetry lên CoreIOT 10\,s/lần \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+Trong \texttt{setup()}, em gọi \texttt{sd\_init()} đầu tiên để tạo mutex trước khi bất kỳ task nào được tạo ra. Đây là yêu cầu bắt buộc vì nếu một task được scheduler chạy trước khi mutex tồn tại, lời gọi \texttt{xSemaphoreTake()} sẽ thất bại ngay lập tức:
+
+\begin{lstlisting}[language=C++,caption={main.cpp -- khởi tạo và tạo 6 task},label={lst:btl-main}]
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    sd_init();               // Tao mutex TRUOC TAT CA -- bat buoc
+    Wire.begin(11, 12);      // I2C cho DHT20 (SDA=11, SCL=12)
+    WiFi.mode(WIFI_AP_STA);  // Vua phat WiFi AP, vua ket noi WiFi STA
+
+    xTaskCreate(TaskLED,       "TaskLED",       2048, NULL, 1, NULL);
+    xTaskCreate(TaskNeoPixel,  "TaskNeoPixel",  2048, NULL, 1, NULL);
+    xTaskCreate(TaskSensorLCD, "TaskSensorLCD", 4096, NULL, 2, NULL);
+    xTaskCreate(TaskWebServer, "TaskWebServer", 8192, NULL, 2, NULL);
+    xTaskCreate(TaskTinyML,    "TaskTinyML",    8192, NULL, 1, NULL);
+    xTaskCreate(TaskCoreIOT,   "TaskCoreIOT",   4096, NULL, 1, NULL);
+}
+
+void loop() { }  // De trong -- FreeRTOS scheduler quan ly toan bo
+\end{lstlisting}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần III: Chi tiết từng Task}
+
+\subsubsection{Task 1 -- TaskLED}
+
+TaskLED điều khiển đồng thời hai thiết bị đèn độc lập. LED Board (GPIO48) nhấp nháy với tốc độ phản ánh ngưỡng nguy hiểm của môi trường. LED Module (GPIO5) bật hoặc tắt theo lệnh điều khiển từ web, đọc qua \texttt{sd\_get\_led\_module()}:
+
+\begin{table}[H]
+\centering
+\caption{Hành vi LED Board (GPIO48) theo nhiệt độ}
+\label{tab:btl-led}
+\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  \textbf{Điều kiện} & \textbf{Trạng thái} & \textbf{Chu kỳ nhấp nháy} \\
+  \midrule
+  $T < 26^\circ C$                     & NORMAL   & 750\,ms bật / 750\,ms tắt \\
+  $26^\circ C \le T < 31^\circ C$      & WARNING  & 250\,ms / 250\,ms \\
+  $T \ge 31^\circ C$                   & CRITICAL & 75\,ms / 75\,ms (rất nhanh) \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Hành vi LED Module (GPIO5)}
+\label{tab:btl-led-module}
+\begin{tabularx}{\textwidth}{lX}
+  \toprule
+  \textbf{Trạng thái} & \textbf{Hành vi} \\
+  \midrule
+  \texttt{sd\_get\_led\_module() == true}  & Sáng liên tục (đã bật từ Web Dashboard) \\
+  \texttt{sd\_get\_led\_module() == false} & Tắt hoàn toàn (mặc định khi khởi động) \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{Task 2 -- TaskNeoPixel}
+
+NeoPixel RGB (GPIO45) phản ánh mức độ ẩm môi trường bằng màu sắc trực quan, cập nhật mỗi 1 giây:
+
+\begin{table}[H]
+\centering
+\caption{Màu NeoPixel theo độ ẩm}
+\label{tab:btl-neo}
+\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  \textbf{Điều kiện} & \textbf{Màu (R,G,B)} & \textbf{Ý nghĩa} \\
+  \midrule
+  $H < 60\%$               & (0, 180, 0) Xanh lá   & Độ ẩm bình thường \\
+  $60\% \le H < 75\%$      & (180, 180, 0) Vàng    & Độ ẩm cao, cần theo dõi \\
+  $H \ge 75\%$             & (180, 0, 0) Đỏ        & Độ ẩm nguy hiểm \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{Task 3 -- TaskSensorLCD}
+
+Task đọc cảm biến DHT20 qua I2C mỗi 5 giây, lọc giá trị hợp lệ, phân loại trạng thái và lưu vào shared data. Ngưỡng phân loại được mô tả trong Bảng~\ref{tab:btl-state}:
+
+\begin{table}[H]
+\centering
+\caption{Ngưỡng phân loại trạng thái hệ thống}
+\label{tab:btl-state}
+\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  \textbf{Trạng thái} & \textbf{Giá trị} & \textbf{Điều kiện} \\
+  \midrule
+  NORMAL   & 0 & $T \le 28^\circ C$ \textbf{và} $H \le 70\%$ \\
+  WARNING  & 1 & $28^\circ C < T \le 33^\circ C$ \textbf{hoặc} $70\% < H \le 80\%$ \\
+  CRITICAL & 2 & $T > 33^\circ C$ \textbf{hoặc} $H > 80\%$ \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=C++,caption={task\_sensor\_lcd.cpp -- đọc DHT20 và phân loại trạng thái},label={lst:btl-sensor}]
+void TaskSensorLCD(void *pvParameters) {
+    DHT20 dht20(&Wire);
+    dht20.begin();
+    vTaskDelay(pdMS_TO_TICKS(2000));  // cho sensor on dinh
+
+    while (1) {
+        if (dht20.read() == DHT20_OK) {
+            float t = dht20.getTemperature();
+            float h = dht20.getHumidity();
+            if (t > -10.0f && t < 80.0f) {      // loc gia tri hop le
+                sd_set_sensor(t, h);             // ghi qua mutex
+                sd_add_history(t, h);            // luu vao circular buffer
+
+                uint8_t state;
+                if      (t > 33.0f || h > 80.0f) state = 2;  // CRITICAL
+                else if (t > 28.0f || h > 70.0f) state = 1;  // WARNING
+                else                              state = 0;  // NORMAL
+                sd_set_state(state);
+
+                const char* lbl[] = {"NORMAL","WARNING","CRITICAL"};
+                Serial.printf("Sensor: T=%.1f H=%.1f -> %s\n", t, h, lbl[state]);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+\end{lstlisting}
+
+\subsubsection{Task 4 -- TaskWebServer}
+
+ESP32 phát WiFi AP \texttt{YoloUNO\_BTL} (mật khẩu \texttt{12345678}), IP \texttt{192.168.4.1}. Toàn bộ HTML, CSS và JavaScript của Dashboard được lưu trong \texttt{PROGMEM} của flash, không cần LittleFS và không yêu cầu kết nối internet:
+
+\begin{table}[H]
+\centering
+\caption{Các endpoint REST API của Web Server}
+\label{tab:btl-endpoints}
+\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  \textbf{Endpoint} & \textbf{Method} & \textbf{Chức năng} \\
+  \midrule
+  \texttt{/}                    & GET & Trả về trang HTML Dashboard \\
+  \texttt{/data}                & GET & JSON trạng thái hiện tại \\
+  \texttt{/history}             & GET & JSON array 20 điểm lịch sử \{t, h\} \\
+  \texttt{/toggle\_led48}       & GET & Đảo trạng thái LED Board GPIO48 \\
+  \texttt{/toggle\_led\_module} & GET & Đảo trạng thái LED Module GPIO5 \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+Response của endpoint \texttt{/data} trả về JSON đầy đủ 7 trường để Dashboard không cần gọi thêm request nào khác:
+
+\begin{lstlisting}[language=C++,caption={Cấu trúc JSON response từ /data},label={lst:btl-json}]
+{
+  "temperature": 32.1,   // do C
+  "humidity":    77.5,   // %
+  "anomaly":     0.2341, // TinyML score 0.0--1.0
+  "led48":       true,   // trang thai LED Board
+  "led_module":  false,  // trang thai LED Module
+  "wifi":        true,   // WiFi STA da ket noi
+  "state":       1       // 0=NORMAL, 1=WARNING, 2=CRITICAL
+}
+\end{lstlisting}
+
+Các tính năng của Web Dashboard bao gồm: đồng hồ bán nguyệt SVG cho nhiệt độ và độ ẩm với màu kim đổi theo ngưỡng và CSS transition animation; biểu đồ xu hướng SVG polyline 20 điểm từ endpoint \texttt{/history} có gradient fill bên dưới đường; ô trạng thái nhấp nháy CSS pulse 0.7\,s khi hệ thống ở mức CRITICAL; thanh gradient anomaly từ xanh đến đỏ; hai nút điều khiển LED độc lập; và live timestamp cập nhật mỗi 3 giây.
+
+\begin{lstlisting}[language=C++,caption={Endpoint /history -- trả về circular buffer qua JSON},label={lst:btl-history-ep}]
+server.on("/history", HTTP_GET, []() {
+    SensorPoint buf[HISTORY_SIZE];
+    int cnt = sd_get_history(buf, HISTORY_SIZE); // doc qua mutex
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (int i = 0; i < cnt; i++) {
+        JsonObject pt = arr.add<JsonObject>();
+        pt["t"] = buf[i].t;
+        pt["h"] = buf[i].h;
+    }
+    String json;
+    serializeJson(doc, json);
+    server.send(200, "application/json", json);
+});
+\end{lstlisting}
+
+\subsubsection{Task 5 -- TaskTinyML}
+
+Model TFLite được include trực tiếp từ \texttt{model\_data.h}, được sinh bởi \texttt{TFL\_For\_MCU.py} ở Lab 4 và truy cập thông qua flag \texttt{-I ../lab4/include} trong \texttt{platformio.ini}. Task chạy inference mỗi 5 giây với đầu vào là nhiệt độ và độ ẩm thô lấy từ shared data qua mutex:
+
+\begin{lstlisting}[language=C++,caption={task\_tinyml.cpp -- inference TFLite mỗi 5 giây},label={lst:btl-tinyml}]
+void TaskTinyML(void *pvParameters) {
+    // ... khoi tao interpreter, AllocateTensors()
+
+    while (1) {
+        float t = 25.0f, h = 60.0f;
+        sd_get_sensor(&t, &h);           // doc qua mutex
+
+        input->data.f[0] = t;            // dau vao: nhiet do tho
+        input->data.f[1] = h;            // dau vao: do am tho
+
+        if (interpreter->Invoke() == kTfLiteOk) {
+            sd_set_anomaly(output->data.f[0]); // ghi score qua mutex
+        }
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+\end{lstlisting}
+
+\subsubsection{Task 6 -- TaskCoreIOT}
+
+TaskCoreIOT kết nối WiFi STA với thông tin cố định trong code, chờ kết nối thành công rồi mới bắt đầu gửi MQTT. Payload telemetry bao gồm 5 trường: nhiệt độ, độ ẩm, anomaly score và trạng thái hai đèn LED:
+
+\begin{lstlisting}[language=C++,caption={task\_coreiot.cpp -- WiFi STA và MQTT CoreIOT},label={lst:btl-coreiot}]
+#define WIFI_SSID      "1007-H1"
+#define WIFI_PASS      "123123123"
+#define COREIOT_TOKEN  "6XJNXZ47LuyvkkIOJZae"
+#define COREIOT_SERVER "app.coreiot.io"
+#define COREIOT_PORT   1883
+
+void TaskCoreIOT(void *pvParameters) {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    while (WiFi.status() != WL_CONNECTED)
+        vTaskDelay(pdMS_TO_TICKS(500));
+    sd_set_wifi(true, WiFi.localIP().toString().c_str());
+
+    PubSubClient mqtt(wifiClient);
+    mqtt.setServer(COREIOT_SERVER, COREIOT_PORT);
+
+    while (1) {
+        if (!mqtt.connected())
+            mqtt.connect("YoloUNO_BTL", COREIOT_TOKEN, "");
+
+        float t = 25.0f, h = 60.0f;
+        sd_get_sensor(&t, &h);
+        float a = sd_get_anomaly();
+
+        String payload = "{\"temperature\":"  + String(t, 1)
+                       + ",\"humidity\":"     + String(h, 1)
+                       + ",\"anomaly\":"      + String(a, 4)
+                       + ",\"led_board\":"    + (sd_get_led48() ? "1" : "0")
+                       + ",\"led_module\":"   + (sd_get_led_module() ? "1" : "0") + "}";
+        mqtt.publish("v1/devices/me/telemetry", payload.c_str());
+        mqtt.loop();
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
+\end{lstlisting}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần IV: Cấu hình và Triển khai}
+
+\begin{lstlisting}[language={},caption={platformio.ini -- Bài tập lớn},label={lst:btl-ini}]
+[env:yolo_uno]
+platform  = espressif32
+board     = yolo_uno
+board_dir = boards        ; thu muc chua yolo_uno.json
+framework = arduino
+monitor_speed = 115200
+
+build_flags =
+    -D ARDUINO_USB_MODE=1
+    -D ARDUINO_USB_CDC_ON_BOOT=1
+    -I ../lab4/include    ; include model_data.h tu Lab 4
+
+lib_deps =
+    robtillaart/DHT20@^0.3.2
+    adafruit/Adafruit NeoPixel@^1.15.4
+    bblanchon/ArduinoJson@^7.2.2
+    tanakamasayuki/TensorFlowLite_ESP32@1.0.0
+    PubSubClient
+
+lib_compat_mode = off     ; can thiet cho TensorFlowLite_ESP32
+\end{lstlisting}
+
+Các bước triển khai thực tế như sau:
+
+\begin{enumerate}
+  \item Build firmware bằng PlatformIO: \texttt{pio run}
+  \item Upload vào board: \texttt{pio run -{}-target upload}
+  \item Kết nối điện thoại vào WiFi \texttt{YoloUNO\_BTL}, mật khẩu \texttt{12345678}
+  \item Mở trình duyệt vào \texttt{http://192.168.4.1} -- Dashboard hiển thị ngay lập tức
+\end{enumerate}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần V: Kết quả và Kiểm tra}
+
+\begin{table}[H]
+\centering
+\caption{Kết quả kiểm tra hệ thống}
+\label{tab:btl-results}
+\begin{tabularx}{\textwidth}{lX}
+  \toprule
+  \textbf{Chức năng kiểm tra} & \textbf{Kết quả quan sát} \\
+  \midrule
+  DHT20 đọc cảm biến         & $T \approx 32^\circ C$, $H \approx 77\%$ -- ổn định, không lỗi I2C \\
+  Phân loại trạng thái       & Serial in đúng: \texttt{Sensor: T=32.X H=77.X -> WARNING} \\
+  LED Board nhấp nháy        & Đổi tốc độ đúng theo 3 ngưỡng nhiệt độ \\
+  LED Module GPIO5           & Bật/tắt ngay khi nhấn nút trên web \\
+  NeoPixel màu sắc           & Hiển thị màu vàng/đỏ theo $H > 60\%$ \\
+  Web Dashboard load         & Trang hiện đầy đủ gauge, chart, nút điều khiển \\
+  Gauge SVG animated         & Kim đồng hồ di chuyển mượt khi giá trị thay đổi \\
+  Biểu đồ xu hướng           & Xuất hiện đường kẻ sau $\ge 2$ lần đọc cảm biến (10\,s) \\
+  Toggle LED Board từ web    & GPIO48 phản hồi ngay, badge BAT/TẮT cập nhật \\
+  Toggle LED Module từ web   & GPIO5 phản hồi ngay, đồng bộ với TaskLED \\
+  MQTT CoreIOT telemetry     & Dashboard CoreIOT cập nhật mỗi 10\,s sau khi STA kết nối \\
+  TinyML anomaly score       & Hiển thị trên web và gửi lên CoreIOT trong cùng payload \\
+  Mutex -- đa task đồng thời & Không lỗi dữ liệu, 6 task chạy ổn định liên tục \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Phần VI: Video Demo}
+
+Video demo hệ thống bài tập lớn được quay thực tế trên board YoloUNO, bao gồm các nội dung: Serial Monitor hiển thị 6 task FreeRTOS đang chạy song song, Web Dashboard IoT trên điện thoại với gauge và biểu đồ xu hướng, thao tác bật/tắt LED Board và LED Module từ web, NeoPixel đổi màu theo độ ẩm, và dữ liệu telemetry cập nhật trên CoreIOT.
+
+\medskip
+\noindent Link video demo: \href{https://drive.google.com/drive/folders/1rj_mFMIHNBBpEbS9YsBBGjevupieDmo9}{\texttt{https://drive.google.com/drive/folders/1rj\_mFMIHNBBpEbS9YsBBGjevupieDmo9}}
+
+% ─────────────────────────────────────────────────────────────
+\subsection{Nhận xét -- Kết luận}
+
+Bài tập lớn đã xây dựng thành công một hệ thống IoT giám sát môi trường đầy đủ với FreeRTOS trên YoloUNO. Kiến trúc Mutex-protected Shared Data giải quyết triệt để vấn đề race condition giữa 6 task chạy song song trên 2 lõi của ESP32-S3, đảm bảo toàn vẹn dữ liệu mà không cần biến toàn cục. Web Dashboard IoT với SVG gauge animated, biểu đồ xu hướng lịch sử và điều khiển thiết bị từ xa là một giải pháp hiển thị thực tế, phù hợp với xu hướng IoT hiện đại. Việc tích hợp TinyML inference trực tiếp trên ESP32 và gửi kết quả lên CoreIOT qua MQTT hoàn thiện vòng lặp thu thập -- phân tích -- hiển thị -- cloud của hệ thống nhúng thông minh.

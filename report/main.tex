@@ -1,0 +1,99 @@
+% Bao cao tong hop 4 Lab - Mon IoT
+% Su dung template HCMUT
+% Yeu cau: hcmut-report.cls va codespace.sty cung thu muc
+
+\documentclass[twoside,final]{hcmut-report}
+\usepackage{codespace}
+
+% Encodings
+\usepackage{gensymb,textcomp}
+
+% Better tables
+\usepackage{array,longtable,multicol,multirow,siunitx,tabularx}
+
+% Better enum
+\usepackage{enumitem}
+
+% Graphics
+\usepackage{caption,float}
+\usepackage[export]{adjustbox}
+
+% References
+\usepackage[nameinlink]{cleveref}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue,citecolor=black]{hyperref}
+
+% Extra packages cho noi dung
+\usepackage{tcolorbox}
+\tcbuselibrary{skins,breakable}
+\usepackage{booktabs}
+
+% Mau sac
+\definecolor{codeblue}{RGB}{0,83,156}
+\definecolor{codegreen}{RGB}{0,120,0}
+\definecolor{codered}{RGB}{180,0,0}
+
+% Custom boxes
+\newtcolorbox{warningbox}{
+    colback=red!5!white, colframe=red!60!black,
+    fonttitle=\bfseries, title={Lưu ý quan trọng},
+    breakable, left=6pt, right=6pt
+}
+\newtcolorbox{notebox}{
+    colback=blue!5!white, colframe=codeblue,
+    fonttitle=\bfseries, title={Ghi chú kỹ thuật},
+    breakable, left=6pt, right=6pt
+}
+\newtcolorbox{criticalbox}{
+    colback=orange!8!white, colframe=orange!80!black,
+    fonttitle=\bfseries, title={Điểm kỹ thuật cốt lõi},
+    breakable, left=6pt, right=6pt  
+}
+
+% ── Thong tin bao cao ────────────────────────────────────────
+\coursename{Internet of Things (IoT)}
+\reporttype{Báo cáo Bài Tập Lớn}
+\title{Hệ thống IoT Giám sát Môi trường\\với FreeRTOS, Mutex và Web Dashboard\\trên nền tảng YoloUNO (ESP32-S3)}
+\advisor{& Giảng viên hướng dẫn &}
+\stuname{%
+  & Họ và Tên Sinh Viên & MSSV \\
+}
+
+\AtBeginDocument{\counterwithin{lstlisting}{section}}
+
+\begin{document}
+\coverpage
+
+% ── Mo ta tong quat ─────────────────────────────────────────
+\section*{Mô tả Bài tập lớn}
+\addcontentsline{toc}{section}{Mô tả Bài tập lớn}
+
+Bài tập lớn này xây dựng hệ thống IoT giám sát môi trường trên YoloUNO (ESP32-S3), kế thừa
+và phát triển từ các bài lab 1--4. Hệ thống gồm 6 FreeRTOS task chạy song song, giao tiếp
+qua \textbf{Mutex-protected Shared Data} (thay thế biến toàn cục), tích hợp TinyML, Web Dashboard
+IoT, và gửi dữ liệu lên cloud qua MQTT CoreIOT.
+
+\begin{table}[H]
+\centering
+\caption{Các thành phần kế thừa từ Lab 1--4}
+\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  \textbf{Nguồn} & \textbf{Kế thừa từ} & \textbf{Mở rộng trong BTL} \\
+  \midrule
+  FreeRTOS 6 Tasks          & Lab 1 & Thêm Mutex, thêm TaskLED Module \\
+  MQTT CoreIOT              & Lab 2 & Gửi thêm anomaly score, trạng thái LED \\
+  DHT20 Sensor              & Lab 1 & Thêm lịch sử 20 điểm, phân loại 3 trạng thái \\
+  TinyML inference          & Lab 4 & Tích hợp vào hệ thống đa task với Mutex \\
+  Web Server                & Lab 4 & Dashboard với SVG gauge, line chart, animation \\
+  \bottomrule
+\end{tabularx}
+\end{table}
+
+\clearpage
+\tableofcontents
+\listoftables
+\lstlistoflistings{}
+
+\clearpage
+\input{chapters/btl.tex}
+
+\end{document}
